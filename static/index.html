@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+  <title>Soporte HUAP – Chat IA</title>
+
+  <style>
+    :root{
+      --bg:#f4f6fb;
+      --panel:#ffffff;
+      --panel2:#f9fafc;
+      --border:#dfe3ee;
+      --txt:#1f2937;
+      --muted:#6b7280;
+      --accent:#2563eb;
+      --accent2:#16a34a;
+      --me:#e0e7ff;
+      --bot:#ecfeff;
+      --shadow: 0 8px 18px rgba(0,0,0,.08);
+      --radius: 18px;
+    }
+
+    *{box-sizing:border-box}
+    html, body{height:100%}
+    body{
+      margin:0;
+      font-family:system-ui,Segoe UI,Roboto,Arial;
+      background:linear-gradient(180deg,#f8fafc,#eef2ff);
+      color:var(--txt);
+      -webkit-text-size-adjust: 100%;
+    }
+
+    .wrap{max-width:1100px;margin:0 auto;padding:18px}
+    .top{
+      display:flex;gap:12px;align-items:center;justify-content:space-between;
+      margin-bottom:12px; flex-wrap:wrap;
+    }
+    .brand{display:flex;gap:12px;align-items:center; min-width: 240px;}
+    .logo{
+      width:42px;height:42px;border-radius:14px;
+      background:linear-gradient(135deg,#2563eb,#22c55e);
+      display:flex;align-items:center;justify-content:center;
+      font-size:22px;color:#fff;box-shadow:0 6px 16px rgba(0,0,0,.15);
+      flex: 0 0 auto;
+    }
+    .title{line-height:1.1}
+    .title h1{margin:0;font-size:18px}
+    .title div{color:var(--muted);font-size:12px}
+
+    .pill{
+      display:flex;gap:8px;align-items:center;border:1px solid var(--border);
+      background:#fff;padding:8px 12px;border-radius:999px;font-size:12px;color:var(--muted);
+      flex: 0 0 auto;
+    }
+    .dot{width:9px;height:9px;border-radius:999px;background:#f59e0b}
+
+    /* GRID DESKTOP */
+    .grid{display:grid;grid-template-columns:320px 1fr;gap:14px}
+
+    .card{
+      border:1px solid var(--border);
+      background:var(--panel);
+      border-radius:var(--radius);
+      box-shadow:var(--shadow);
+      overflow:hidden;
+    }
+
+    .side{padding:16px}
+    .side h3{margin:0 0 12px 0;font-size:13px;color:var(--muted);font-weight:700;letter-spacing:.4px}
+    .btns{display:flex;flex-direction:column;gap:12px}
+
+    .btn{
+      display:block;
+      border:1px solid var(--border);
+      background:var(--panel2);
+      color:var(--txt);
+      padding:14px;
+      border-radius:16px;
+      cursor:pointer;
+      text-align:left;
+      transition:all .15s ease;
+      text-decoration:none;
+      width: 100%;
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+    .btn:hover{background:#eef2ff;transform:translateY(-1px)}
+    .btn:active{transform:translateY(0px)}
+    .btn b{display:block;font-size:14px}
+    .btn span{display:block;color:var(--muted);font-size:12px;margin-top:4px}
+    .hint{margin-top:10px;color:var(--muted);font-size:12px}
+
+    .main{display:flex;flex-direction:column}
+
+    .chat-card{
+      display:flex;
+      flex-direction:column;
+      /* En desktop sigue parecido, en móvil lo ajustamos con media query */
+      height: calc(72vh + 64px);
+    }
+
+    #chat{
+      flex:1;
+      overflow-y:auto;
+      padding:16px;
+      background:var(--panel2);
+      border-radius:var(--radius) var(--radius) 0 0;
+      -webkit-overflow-scrolling: touch;
+      scroll-behavior: smooth;
+    }
+
+    .row{display:flex;margin:12px 0}
+    .row.me{justify-content:flex-end}
+    .row.bot{justify-content:flex-start}
+
+    .bubble{
+      max-width:78%;
+      border-radius:18px;
+      padding:14px;
+      border:1px solid var(--border);
+      white-space:pre-wrap;
+      line-height:1.4;
+      box-shadow:0 4px 10px rgba(0,0,0,.06);
+      font-size:14px;
+      background:#fff;
+      word-break: break-word;
+    }
+    .bubble.me{background:var(--me)}
+    .bubble.bot{background:var(--bot)}
+    .meta{font-size:11px;color:var(--muted);margin:0 8px;align-self:flex-end; white-space:nowrap}
+
+    .composer{
+      display:flex;
+      gap:10px;
+      padding:12px;
+      border-top:1px solid var(--border);
+      background:var(--panel);
+      border-radius:0 0 var(--radius) var(--radius);
+      align-items:center;
+    }
+
+    input{
+      flex:1;
+      padding:14px 16px;
+      border-radius:16px;
+      border:1px solid var(--border);
+      background:#fff;
+      color:var(--txt);
+      outline:none;
+      font-size:16px; /* importante en iOS: evita zoom */
+      min-width: 0;
+    }
+
+    .send{
+      padding:14px 18px;
+      border-radius:16px;
+      border:none;
+      background:linear-gradient(135deg,#2563eb,#22c55e);
+      color:#fff;
+      font-weight:700;
+      cursor:pointer;
+      white-space:nowrap;
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+
+    /* BOTÓN TOGGLE PARA MÓVIL */
+    .mobile-toggle{
+      display:none;
+      border:1px solid var(--border);
+      background:#fff;
+      padding:10px 12px;
+      border-radius:14px;
+      font-size:12px;
+      color:var(--muted);
+      cursor:pointer;
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+
+    /* RESPONSIVE */
+    @media (max-width: 980px){
+      .wrap{padding:14px}
+      .grid{grid-template-columns: 1fr}
+      .chat-card{height: auto}
+    }
+
+    @media (max-width: 520px){
+      .wrap{padding:12px}
+      .top{gap:10px}
+      .title h1{font-size:16px}
+      .title div{font-size:11px}
+      .pill{padding:7px 10px}
+
+      /* Sidebar colapsable */
+      .mobile-toggle{display:inline-flex; align-items:center; gap:8px}
+      .side{padding:12px}
+      .side.collapsed .btns,
+      .side.collapsed .hint,
+      .side.collapsed h3{display:none}
+
+      /* Chat ocupa alto del móvil con dvh (corrige barras de navegador) */
+      .chat-card{
+        height: calc(100dvh - 140px); /* header + paddings aprox */
+        min-height: 420px;
+      }
+
+      #chat{padding:12px}
+      .bubble{max-width: 88%; font-size:14px; padding:12px}
+      .composer{gap:8px; padding:10px}
+      .send{padding:14px 14px}
+      input{padding:14px 14px}
+    }
+  </style>
+</head>
+
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div class="brand">
+        <div class="logo">🏥</div>
+        <div class="title">
+          <h1>Soporte HUAP – Chat IA</h1>
+          <div>FastAPI • phi3:mini • Streaming by Ing Arturo Moya</div>
+        </div>
+      </div>
+
+      <div style="display:flex; gap:10px; align-items:center;">
+        <button class="mobile-toggle" id="toggleSide" type="button" aria-expanded="true">
+          ☰ Accesos rápidos
+        </button>
+        <div class="pill"><span class="dot" id="dot"></span><span id="status">Conectando…</span></div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card side" id="sidePanel">
+        <h3>Accesos rápidos</h3>
+        <div class="btns">
+
+          <a class="btn" href="http://sistemas.hhuap.local/" target="_blank" rel="noopener">
+            <b>📝📄 Link de todos los Sistema TI</b>
+            <span>🏛️ Formato institucional • 🚀 Abrir portal</span>
+          </a>
+
+          <button class="btn" type="button" data-q="SINA no carga o está lento. Dame pasos de validación, qué revisar y cómo escalar.">
+            <b>🧠🖥️ Problemas SINA</b>
+            <span>🌐 Red • ⚙️ Servicios • 👤 Usuario</span>
+          </button>
+
+          <button class="btn" type="button" data-q="No puedo emitir LME. Dame un diagnóstico paso a paso y qué evidencias adjuntar.">
+            <b>🧾🏥 Licencia Médica Electrónica</b>
+            <span>✅ Checklist • 📎 Evidencias • ⏫ Escalamiento</span>
+          </button>
+
+          <button class="btn" type="button" data-q="El sistema ERP presenta problemas. Dame pasos de validación y cómo escalar.">
+            <b>🏢📊 Problemas ERP</b>
+            <span>⚙️ Procesos • 🌐 Conectividad • 🔁 Integraciones</span>
+          </button>
+
+          <button class="btn" type="button" data-q="Redcap: problemas, claves, accesos, requerimientos">
+            <b>🧪📋 Redcap</b>
+            <span>❗ Problemas • 🔑 Claves • 👤 Accesos • 📝 Requerimientos</span>
+          </button>
+
+          <a class="btn" href="http://solicitudes.hhuap.local/" target="_blank" rel="noopener">
+            <b>🔐👤 Accesos y Usuario 📝📄 Sistema de Requerimientos (REQ TI)</b>
+            <span>🔑 Permisos • 🔒 Bloqueos • 🔄 Recuperación</span>
+            <span>🏛️ Formato institucional • 🚀 Abrir portal</span>
+          </a>
+
+        </div>
+
+        <div class="hint">Tip: Enter para enviar. La IA escribe en vivo.</div>
+      </div>
+
+      <div class="main">
+        <div class="card chat-card">
+          <div id="chat"></div>
+
+          <div class="composer">
+            <input id="msg" inputmode="text" autocomplete="off" autocapitalize="sentences" placeholder="Escribe tu consulta..."/>
+            <button id="send" class="send" type="button">Enviar</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const chat = document.getElementById("chat");
+  const msg = document.getElementById("msg");
+  const send = document.getElementById("send");
+  const statusEl = document.getElementById("status");
+  const dot = document.getElementById("dot");
+
+  // Responsive: sidebar toggle en móvil
+  const sidePanel = document.getElementById("sidePanel");
+  const toggleSide = document.getElementById("toggleSide");
+
+  function isMobile() {
+    return window.matchMedia && window.matchMedia("(max-width: 520px)").matches;
+  }
+
+  function setSideCollapsed(collapsed){
+    if (!isMobile()) {
+      sidePanel.classList.remove("collapsed");
+      toggleSide?.setAttribute("aria-expanded","true");
+      return;
+    }
+    if (collapsed) {
+      sidePanel.classList.add("collapsed");
+      toggleSide?.setAttribute("aria-expanded","false");
+    } else {
+      sidePanel.classList.remove("collapsed");
+      toggleSide?.setAttribute("aria-expanded","true");
+    }
+  }
+
+  // Por defecto en móvil: colapsado para que se vea el chat primero
+  window.addEventListener("load", ()=>{
+    setSideCollapsed(isMobile());
+  });
+
+  window.addEventListener("resize", ()=>{
+    // si cambias orientación o tamaño, ajusta colapso
+    setSideCollapsed(isMobile());
+  });
+
+  toggleSide?.addEventListener("click", ()=>{
+    const collapsed = sidePanel.classList.contains("collapsed");
+    setSideCollapsed(!collapsed);
+  });
+
+  function getSid() {
+    const k = "huap_chat_sid";
+    let sid = localStorage.getItem(k);
+    if (!sid) {
+      sid = (crypto.randomUUID && crypto.randomUUID())
+        || (String(Date.now()) + Math.random().toString(16).slice(2));
+      localStorage.setItem(k, sid);
+    }
+    return sid;
+  }
+
+  function add(role, text){
+    const row = document.createElement("div");
+    row.className = "row " + role;
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = (role==="me") ? "Tú" : "Asistente";
+
+    const bubble = document.createElement("div");
+    bubble.className = "bubble " + role;
+    bubble.textContent = text;
+
+    if(role==="me"){ row.appendChild(bubble); row.appendChild(meta); }
+    else{ row.appendChild(meta); row.appendChild(bubble); }
+
+    chat.appendChild(row);
+    chat.scrollTop = chat.scrollHeight;
+    return bubble;
+  }
+
+  function setStatus(text, color){
+    statusEl.textContent = text;
+    dot.style.background = color;
+  }
+
+  // Estado inicial
+  setStatus("Conectando…", "#f59e0b");
+
+  async function sendStream(text){
+    add("me", text);
+
+    const bubble = add("bot", "");
+    bubble.textContent = "Escribiendo…";
+
+    const sid = getSid();
+    const url = "/api/chat/stream?message=" + encodeURIComponent(text)
+              + "&sid=" + encodeURIComponent(sid);
+
+    let es;
+    try{
+      es = new EventSource(url);
+      setStatus("Conectado", "#22c55e");
+    }catch(e){
+      setStatus("Sin conexión", "#ef4444");
+      bubble.textContent = "No se pudo conectar al servidor. Verifica red/VPN o la URL del servicio.";
+      return;
+    }
+
+    let out = "";
+
+    es.onmessage = (ev)=>{
+      try{
+        const data = JSON.parse(ev.data);
+        if(data.type==="token"){
+          out += data.value;
+          bubble.textContent = out;
+          chat.scrollTop = chat.scrollHeight;
+        }
+        if(data.type==="done"){
+          es.close();
+        }
+      }catch(err){
+        // si llega algo no JSON, lo mostramos igual
+        out += String(ev.data || "");
+        bubble.textContent = out;
+      }
+    };
+
+    es.onerror = ()=>{
+      setStatus("Reconectando…", "#f59e0b");
+      // EventSource reintenta solo; si tu backend corta, esto ayuda a informar al usuario.
+    };
+  }
+
+  send.onclick=()=>{
+    const t = msg.value.trim();
+    if(t){
+      // en móvil, colapsa accesos rápidos al enviar para priorizar chat
+      if(isMobile()) setSideCollapsed(true);
+      sendStream(t);
+      msg.value="";
+      msg.focus();
+    }
+  };
+
+  msg.addEventListener("keydown", e=>{
+    if(e.key==="Enter"){
+      e.preventDefault();
+      send.onclick();
+    }
+  });
+
+  document.querySelectorAll("button.btn").forEach(b=>{
+    b.addEventListener("click", ()=>{
+      if(isMobile()) setSideCollapsed(true);
+      sendStream(b.dataset.q);
+    });
+  });
+
+  add("bot","Hola 👋 Soy Soporte HUAP – Chat IA. Cuéntame el problema y te respondo en pasos numerados.");
+</script>
+</body>
+</html>

@@ -1,0 +1,264 @@
+# /opt/huap-chat/app/main.py
+# Soporte HUAP – Chat IA (FastAPI + Ollama + SSE)
+#
+# Endpoints:
+#   GET  /               -> entrega el frontend (static/index.html)
+#   GET  /api/health     -> healthcheck
+#   POST /api/chat       -> chat normal (JSON)
+#   GET  /api/chat/stream?message=...  -> streaming SSE (EventSource)
+#
+# Requisitos:
+#   pip install fastapi uvicorn httpx
+#
+# Notas:
+# - Ollama corre en 127.0.0.1:11434
+# - Uvicorn corre en 127.0.0.1:8000 (detrás de Nginx)
+# - Streaming SSE: NO debe haber buffering en Nginx para /api/chat/stream
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from typing import AsyncGenerator, Dict, Any, Optional
+
+import httpx
+from fastapi import FastAPI, Query, Body, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+
+# =========================
+# Configuración
+# =========================
+PROJECT_ROOT = "/opt/huap-chat"
+
+STATIC_DIR = os.getenv("STATIC_DIR", f"{PROJECT_ROOT}/static")
+INDEX_HTML = os.getenv("INDEX_HTML", f"{STATIC_DIR}/index.html")
+
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
+MODEL = os.getenv("MODEL", "phi3:mini")
+
+# Prompt corto (mejor rendimiento))
+SYSTEM_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    "Eres Soporte HUAP (TI).\n"
+    "Responde en español, claro y profesional.\n"
+    "Entrega respuestas breves con información básica.\n"
+    "Si es técnico, usa pasos numerados y concretos.\n"
+    "Si falta información, solicita solo lo mínimo necesario.\n"
+    "escala ofreciendo al usuario un intereacion humana al 281499 o otra via en enviar correo electonico al operaciones@huap.online.\n"
+    "No solicites ni menciones datos sensibles o clínicos.\n"
+)
+
+
+# Opciones para reducir carga (puedes ajustar)
+DEFAULT_OPTIONS = {
+    "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "1024")),
+    "num_predict": int(os.getenv("OLLAMA_NUM_PREDICT", "256")),
+}
+
+KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")  # mantener “caliente”
+
+
+# =========================
+# App
+# =========================
+app = FastAPI(title="Soporte HUAP – Chat IA", version="1.0.0")
+
+# Servir estáticos en /static
+# (Si usas Nginx con alias /static/, igual puede quedar montado acá sin problema)
+if os.path.isdir(STATIC_DIR):
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+# =========================
+# Utilidades
+# =========================
+def is_greeting(text: str) -> bool:
+    """
+    Detecta saludos, tolerando typos tipo 'holsa', 'holaa', etc.
+    """
+    t = (text or "").lower().strip()
+    return bool(
+        re.match(
+            r"^(hol\w*|buenas|buenos\s+dias|buenas\s+tardes|buenas\s+noches|hey|hello)\b",
+            t,
+        )
+    )
+
+
+def greeting_reply() -> str:
+    return "Hola 👋 Soy Soporte HUAP – Chat IA. Cuéntame el problema y te respondo en pasos numerados."
+
+
+def build_prompt(user_msg: str) -> str:
+    """
+    Construye el prompt final enviado al modelo.
+    """
+    return f"{SYSTEM_PROMPT}\n\nUsuario: {user_msg}\nAsistente:"
+
+
+async def ollama_generate_nonstream(prompt: str) -> str:
+    """
+    Llamada no-stream a Ollama.
+    """
+    payload: Dict[str, Any] = {
+        "model": MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "keep_alive": KEEP_ALIVE,
+        "options": DEFAULT_OPTIONS,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=120) as client:
+            r = await client.post(f"{OLLAMA_URL}/api/generate", json=payload)
+            r.raise_for_status()
+            data = r.json()
+            return (data.get("response") or "").strip()
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"Error comunicando con Ollama: {e}") from e
+
+
+async def ollama_stream(prompt: str) -> AsyncGenerator[str, None]:
+    """
+    Stream desde Ollama (api/generate stream=True).
+    Devuelve tokens como strings (response chunks).
+    """
+    payload: Dict[str, Any] = {
+        "model": MODEL,
+        "prompt": prompt,
+        "stream": True,
+        "keep_alive": KEEP_ALIVE,
+        "options": DEFAULT_OPTIONS,
+    }
+
+    async with httpx.AsyncClient(timeout=None) as client:
+        async with client.stream("POST", f"{OLLAMA_URL}/api/generate", json=payload) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line:
+                    continue
+                # Ollama emite JSON por línea
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
+
+                chunk = data.get("response")
+                if chunk:
+                    yield chunk
+
+                if data.get("done"):
+                    break
+
+
+def sse(data: Dict[str, Any]) -> str:
+    """
+    Formato SSE:
+      data: {...}\n\n
+    """
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+# =========================
+# Rutas
+# =========================
+@app.get("/")
+async def root() -> FileResponse:
+    """
+    Entrega el frontend principal.
+    """
+    if not os.path.isfile(INDEX_HTML):
+        raise HTTPException(status_code=404, detail=f"No existe index.html en {INDEX_HTML}")
+    return FileResponse(INDEX_HTML)
+
+
+@app.get("/api/health")
+async def health() -> JSONResponse:
+    """
+    Healthcheck básico.
+    """
+    return JSONResponse(
+        {
+            "status": "ok",
+            "model": MODEL,
+            "ollama_url": OLLAMA_URL,
+            "ts": int(time.time()),
+        }
+    )
+
+
+@app.post("/api/chat")
+async def chat(payload: Dict[str, Any] = Body(...)) -> JSONResponse:
+    """
+    Chat normal (no streaming).
+    Espera JSON:
+      { "message": "..." }
+    """
+    message = (payload.get("message") or "").strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Falta 'message'")
+
+    if is_greeting(message):
+        return JSONResponse({"reply": greeting_reply()})
+
+    prompt = build_prompt(message)
+    reply = await ollama_generate_nonstream(prompt)
+    return JSONResponse({"reply": reply})
+
+
+@app.get("/api/chat/stream")
+async def chat_stream(message: str = Query(..., min_length=1)) -> StreamingResponse:
+    """
+    Streaming SSE para EventSource (frontend).
+    Ej:
+      /api/chat/stream?message=Hola
+    """
+    msg = (message or "").strip()
+
+    # Saludos: respuesta inmediata sin LLM
+    if is_greeting(msg):
+        async def quick() -> AsyncGenerator[str, None]:
+            yield sse({"type": "token", "value": greeting_reply()})
+            yield sse({"type": "done"})
+        return StreamingResponse(
+            quick(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        # Status inicial
+        yield sse({"type": "status", "value": "generando"})
+
+        prompt = build_prompt(msg)
+
+        try:
+            async for token in ollama_stream(prompt):
+                yield sse({"type": "token", "value": token})
+
+            yield sse({"type": "done"})
+        except httpx.HTTPError as e:
+            yield sse({"type": "error", "value": f"Error Ollama: {str(e)}"})
+            yield sse({"type": "done"})
+        except Exception as e:
+            # Evita que FastAPI bote 500 sin enviar nada
+            yield sse({"type": "error", "value": f"Error interno: {str(e)}"})
+            yield sse({"type": "done"})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # ayuda con Nginx
+        },
+    )

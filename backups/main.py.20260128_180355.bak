@@ -1,0 +1,492 @@
+# /opt/huap-chat/app/main.py
+# Soporte HUAP – Chat IA (FastAPI + Ollama + SSE)
+#
+# Endpoints:
+#   GET  /               -> entrega el frontend (static/index.html)
+#   GET  /api/health     -> healthcheck
+#   POST /api/chat       -> chat normal (JSON)
+#   GET  /api/chat/stream?message=...  -> streaming SSE (EventSource)
+#
+# Requisitos:
+#   pip install fastapi uvicorn httpx
+#
+# Notas:
+# - Ollama corre en 127.0.0.1:11434
+# - Uvicorn corre en 127.0.0.1:8000 (detrás de Nginx)
+# - Streaming SSE: NO debe haber buffering en Nginx para /api/chat/stream
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from typing import AsyncGenerator, Dict, Any, Optional
+
+import httpx
+from fastapi import FastAPI, Query, Body, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+# =========================
+# Configuración
+# =========================
+PROJECT_ROOT = "/opt/huap-chat"
+
+STATIC_DIR = os.getenv("STATIC_DIR", f"{PROJECT_ROOT}/static")
+INDEX_HTML = os.getenv("INDEX_HTML", f"{STATIC_DIR}/index.html")
+
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
+MODEL = os.getenv("MODEL", "phi3:mini")
+
+# Prompt corto (mejor rendimiento) - SIN escalamiento y SIN "NO MOSTRAR"
+SYSTEM_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    "Eres Soporte HUAP (TI).\n"
+    "Responde en español, claro y profesional.\n"
+    "Sé breve y directo.\n"
+    "Entrega solo información básica y accionable.\n"
+    "Si es técnico, usa pasos numerados cortos.\n"
+    "Si falta información, solicita solo lo mínimo necesario.\n"
+    "No inventes procedimientos.\n"
+    "No solicites ni menciones datos sensibles o clínicos.\n"
+    "No ofrezcas contacto humano salvo insistencia del usuario.\n"
+)
+
+# Opciones para reducir carga (puedes ajustar)
+DEFAULT_OPTIONS = {
+    "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "1024")),
+    "num_predict": int(os.getenv("OLLAMA_NUM_PREDICT", "140")),
+}
+KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")  # mantener “caliente”
+
+# HUAP: Portal + escalamiento (solo si insiste)
+REQ_PORTAL_URL = os.getenv("REQ_PORTAL_URL", "http://solicitudes.hhuap.local/")
+ESCALATION_PHONE = os.getenv("ESCALATION_PHONE", "Anexo 281499")
+ESCALATION_EMAIL = os.getenv("ESCALATION_EMAIL", "operaciones@huap.online")
+
+# =========================
+# App
+# =========================
+app = FastAPI(title="Soporte HUAP - Chat IA", version="1.0.0")
+
+# Servir estáticos en /static/
+if os.path.isdir(STATIC_DIR):
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# =========================
+# Utilidades
+# =========================
+def sse(data: Dict[str, Any]) -> str:
+    """
+    Formato SSE:
+      data: {...}\n\n
+    """
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def is_greeting(text: str) -> bool:
+    """
+    Detecta saludos, tolerando typos tipo 'holsa', 'holaa', etc.
+    """
+    t = (text or "").lower().strip()
+    return bool(
+        re.match(
+            r"^(hol\w*|buenas|buenos\s+dias|buenas\s+tardes|buenas\s+noches|hey|hello)\b",
+            t,
+        )
+    )
+
+
+def greeting_reply() -> str:
+    return "Hola 👋 Soy Soporte HUAP – Chat IA. Indica el sistema (SINA/ERP/LIS/RIS-PACS/Red/Correo/Office) y el síntoma."
+
+
+def user_insists(text: str) -> bool:
+    t = (text or "").lower()
+    return any(w in t for w in [
+        "insisto", "urgente", "humano", "escalar", "escalamiento",
+        "no sirve", "no funciona", "sigue igual", "critico", "crítico",
+        "necesito hablar", "persona"
+    ])
+
+
+def escalation_hint() -> str:
+    return (
+        f"Si necesitas escalar y hablar con un humano: {ESCALATION_PHONE} "
+        f"o envía tu requerimiento a {ESCALATION_EMAIL}."
+    )
+
+
+def is_access_request(text: str) -> bool:
+    """
+    Todo lo de claves/permisos -> Portal REQ TI
+    """
+    t = (text or "").lower()
+    return any(k in t for k in [
+        "clave", "claves", "contraseña", "password", "usuario", "cuenta",
+        "acceso", "permisos", "permiso", "perfil", "rol",
+        "bloqueo", "bloqueado", "reset", "restablecer", "habilitar",
+        "crear usuario", "alta usuario"
+    ])
+
+
+def detect_system_hint(text: str) -> str:
+    t = (text or "").lower()
+    if "sina" in t or "ficha" in t:
+        return "SINA / Ficha Clínica"
+    if "erp" in t or "bodega" in t or "pedido" in t:
+        return "ERP (Pedidos Bodega)"
+    if "lis" in t or "laboratorio" in t:
+        return "LIS (Laboratorio)"
+    if "ris" in t or "pacs" in t or "rayos" in t or "imagenologia" in t or "imagenología" in t:
+        return "RIS/PACS (Imagenología/Rayos)"
+    if "correo" in t or "outlook" in t or "email" in t:
+        return "Correo"
+    if "internet" in t or "wifi" in t or "red" in t or "navega" in t:
+        return "Red/Internet"
+    if "word" in t or "excel" in t or "powerpoint" in t or "office" in t:
+        return "Office"
+    return "el sistema"
+
+
+def access_reply(system_name: str) -> str:
+    return (
+        f"Solicitud de accesos/claves para {system_name}:\n"
+        f"1) Ingresa un requerimiento en: {REQ_PORTAL_URL}\n"
+        "2) Indica: nombre completo, RUT, unidad/servicio, sistema y perfil/rol requerido.\n"
+        "3) Si es bloqueo/error: adjunta captura + hora del evento.\n"
+    )
+
+
+# =========================
+# Plantillas rápidas (sin IA)
+# =========================
+TEMPLATES = [
+    # Sistemas HUAP
+    {
+        "id": "SINA_FICHA",
+        "keywords": ["sina", "ficha clinica", "ficha clínica,florence"],
+        "reply": (
+            "SINA / Ficha Clínica:\n"
+            "1) Confirma si afecta a 1 usuario o a varios.\n"
+            "2) Cierra sesión y vuelve aprobar\n"
+            "3) Verifica si hay red (intranet/otro sitio interno).\n"
+            "4) Si hay error: mensaje exacto + hora + unidad.\n"
+            "Si es clave o permisos y usuario inactivo: usa “Accesos y Usuario / REQ TI”.\n"
+        ),
+    },
+    {
+        "id": "ERP_BODEGA",
+        "keywords": ["erp", "bodega", "pedido", "pedidos", "insumo", "stock","farmaco","abastecimiento","PAC"],
+        "reply": (
+            "ERP – Pedidos Bodega- PAC:\n"
+            "1) Indica módulo: crear pedido / aprobar / stock / impresión.\n"
+            "2) Prueba con otro usuario (descartar perfil).\n"
+            "3) Si falla: hora + pantalla/módulo + captura.al correo operaciones@huap.online\n"
+            "Si es clave/permisos: usa “Accesos y Usuario / REQ TI”.\n"
+        ),
+    },
+    {
+        "id": "LIS",
+        "keywords": ["lis", "laboratorio", "examen", "muestra", "resultado", "orden"],
+        "reply": (
+            "LIS – Laboratorio:\n"
+            "1) Indica si es orden, toma de muestra o resultados.\n"
+            "2) Confirma si es 1 usuario o varios.\n"
+            "3) Adjunta error + hora + box/equipo.al correo operaciones@huap.online\n"
+            "Si es clave/permisos: usa “Accesos y Usuario / REQ TI”.\n"
+        ),
+    },
+    {
+        "id": "RIS_PACS",
+        "keywords": ["ris", "pacs", "rayos", "imagenologia", "imagenología", "dicom", "visor", "worklist"],
+        "reply": (
+            "RIS/PACS – Imagenología:\n"
+            "1) Indica síntoma: acceso / worklist / visor / DICOM / informes.\n"
+            "2) Confirma si es 1 PC o varias (sala/servicio).\n"
+            "3) Adjunta captura + hora + sala/estación.al correo operaciones@huap.online\n"
+            "Si es clave/permisos: usa “Accesos y Usuario / REQ TI”.\n"
+        ),
+    },
+
+    # Red / Internet
+    {
+        "id": "RED_INTERNET",
+        "keywords": ["sin red", "internet", "wifi", "wi-fi", "lan", "cable", "no navega", "red lenta", "vpn"],
+        "reply": (
+            "Red/Internet:\n"
+            "1) Confirma si es Wi-Fi o cable.\n"
+            "2) Prueba si otro equipo del sector tiene conexión.\n"
+            "3) Reinicia equipo y router si es WIFI  y verifica cable que este bien conectado.\n"
+            "4) Si es masivo: unidad + hora + tipo (Wi-Fi/cable).\n"
+            "5) Si el error persiste llamar al anexo 241499 y o desde cel +56225681499 o al correo operaciones@huap.online.\n" 
+     ),
+    },
+    {
+        "id": "INTERNET_NAVEGACION",
+        "keywords": ["navegacion", "navegación", "no abre pagina", "no abre página", "sitio bloqueado", "dns", "proxy", "certificado", "err_ssl"],
+        "reply": (
+            "Internet/Navegación:\n"
+            "1) Confirma si afecta a 1 PC o a varios.\n"
+            "2) Prueba otro navegador o modo incógnito.\n"
+            "3) Verifica si otros sitios abren.\n"
+            "4) Si es un sitio específico: URL + hora + captura del error.\n"
+            "5) Si el error persiste llamar al anexo 241499 y o desde cel +56225681499 o al correo operaciones@huap.online.\n" 
+         ),
+    },
+
+    # Office
+    {
+        "id": "OFFICE_WORD",
+        "keywords": ["word", "doc", "docx", "word no abre", "no abre word", "archivo dañado", "corrupto"],
+        "reply": (
+            "Word:\n"
+            "1) Prueba abrir otro archivo.\n"
+            "2) Reinicia Word/equipo.\n"
+            "3) Si el archivo está dañado: “Abrir y reparar”.\n"
+            "4) Si persiste: versión Office + captura del error.\n"
+             
+        ),
+    },
+    {
+        "id": "OFFICE_EXCEL",
+        "keywords": ["excel", "xlsx", "xls", "excel no abre", "no abre excel", "macro", "xlsm", "habilitar macros"],
+        "reply": (
+            "Excel:\n"
+            "1) Prueba abrir otro archivo.\n"
+            "2) Si es .xlsm: habilita contenido/macros.\n"
+            "3) Si está lento: cierra planillas pesadas.\n"
+            "4) Si persiste: versión Office + captura del error.\n"
+            "5) si el error persiste llamar al anexo 241499 y o desde cel +56225681499 o al correo operaciones.huap.online.\n"
+        ),
+    },
+    {
+        "id": "OFFICE_POWERPOINT",
+        "keywords": ["powerpoint", "ppt", "pptx", "powerpoint no abre", "no abre powerpoint", "video no reproduce"],
+        "reply": (
+            "PowerPoint:\n"
+            "1) Prueba abrir otra presentación.\n"
+            "2) Si falla un video: conviértelo a .mp4.\n"
+            "3) Guarda como copia y vuelve a abrir.\n"
+            "4) Si persiste: versión Office + captura del error.\n"
+            "5) si el error persiste llamar al anexo 241499 y o desde cel +56225681499 o al correo operaciones.huap.online.\n"
+        ),
+    },
+
+    # Correo y Telefonía
+    {
+        "id": "CORREO",
+        "keywords": ["correo", "email", "outlook", "webmail", "no puedo enviar", "no puedo recibir", "buzon lleno", "buzón lleno", "smtp", "imap"],
+        "reply": (
+            "Correo:\n"
+            "1) Confirma si es Outlook o Webmail.\n"
+            "2) Indica si falla enviar, recibir o iniciar sesión.\n"
+            "3) Prueba desde otro equipo/navegador.\n"
+            "4) Adjunta captura + hora.\n"
+            "5) Si el error persiste llamar al anexo 241499 y o desde cel +56225681499 o al correo operaciones@huap.online.\n" 
+            "Si es clave/acceso: usa “Accesos y Usuario / REQ TI”.\n"
+            
+        ),
+    },
+    {
+        "id": "TELEFONIA",
+        "keywords": ["anexo", "telefono", "teléfono", "sin tono", "no puedo llamar", "no entran llamadas", "desvio", "desvío", "extensión"],
+        "reply": (
+            "Telefonía/Anexos:\n"
+            "1) Deconecta el anexo telefonico del cable de red o de adaptador de energis\n"
+            "2) Espera 10 segundos con el equipo apagado\n"
+            "3) volver a conectar todo  y deberis encender \n"
+            "4) Esérar el encendido completo del equipo y probar \n"
+            "5) Si el error persiste llamar al anexo 241499 y o desde cel +56225681499 o al correo operaciones@huap.online.\n" 
+        ),
+    },
+]
+
+
+def find_template(message: str) -> Optional[Dict[str, Any]]:
+    t = (message or "").lower()
+    for tpl in TEMPLATES:
+        if any(k in t for k in tpl["keywords"]):
+            return tpl
+    return None
+
+
+def build_prompt(user_msg: str) -> str:
+    return f"{SYSTEM_PROMPT}\nUsuario: {user_msg}\nAsistente:"
+
+
+async def ollama_generate_nonstream(prompt: str) -> str:
+    payload: Dict[str, Any] = {
+        "model": MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "keep_alive": KEEP_ALIVE,
+        "options": DEFAULT_OPTIONS,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=120) as client:
+            r = await client.post(f"{OLLAMA_URL}/api/generate", json=payload)
+            r.raise_for_status()
+            data = r.json()
+            return (data.get("response") or "").strip()
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"Error comunicando con Ollama: {e}") from e
+
+
+async def ollama_stream(prompt: str) -> AsyncGenerator[str, None]:
+    payload: Dict[str, Any] = {
+        "model": MODEL,
+        "prompt": prompt,
+        "stream": True,
+        "keep_alive": KEEP_ALIVE,
+        "options": DEFAULT_OPTIONS,
+    }
+    async with httpx.AsyncClient(timeout=None) as client:
+        async with client.stream("POST", f"{OLLAMA_URL}/api/generate", json=payload) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
+
+                chunk = data.get("response")
+                if chunk:
+                    yield chunk
+
+                if data.get("done"):
+                    break
+
+
+# =========================
+# Rutas
+# =========================
+@app.get("/")
+async def root() -> FileResponse:
+    if not os.path.isfile(INDEX_HTML):
+        raise HTTPException(status_code=404, detail=f"No existe index.html en {INDEX_HTML}")
+    return FileResponse(INDEX_HTML)
+
+
+@app.get("/api/health")
+async def health() -> JSONResponse:
+    return JSONResponse(
+        {
+            "status": "ok",
+            "model": MODEL,
+            "ollama_url": OLLAMA_URL,
+            "ts": int(time.time()),
+        }
+    )
+
+
+@app.post("/api/chat")
+async def chat(payload: Dict[str, Any] = Body(...)) -> JSONResponse:
+    message = (payload.get("message") or "").strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Falta 'message'")
+
+    # 0) Saludos: instantáneo
+    if is_greeting(message):
+        return JSONResponse({"reply": greeting_reply()})
+
+    # 1) Accesos/Claves: siempre portal
+    if is_access_request(message):
+        sysname = detect_system_hint(message)
+        reply = access_reply(sysname)
+        if user_insists(message):
+            reply += "\n\n" + escalation_hint()
+        return JSONResponse({"reply": reply})
+
+    # 2) Plantillas: instantáneo
+    tpl = find_template(message)
+    if tpl:
+        reply = tpl["reply"]
+        if user_insists(message):
+            reply = reply.rstrip() + "\n\n" + escalation_hint()
+        return JSONResponse({"reply": reply})
+
+    # 3) IA: solo si no calzó nada
+    prompt = build_prompt(message)
+    reply = await ollama_generate_nonstream(prompt)
+
+    # Escalamiento solo por insistencia
+    if user_insists(message):
+        reply = reply.rstrip() + "\n\n" + escalation_hint()
+
+    return JSONResponse({"reply": reply})
+
+
+@app.get("/api/chat/stream")
+async def chat_stream(message: str = Query(..., min_length=1)) -> StreamingResponse:
+    msg = (message or "").strip()
+
+    # A) Saludos: instantáneo
+    if is_greeting(msg):
+        async def quick_greet() -> AsyncGenerator[str, None]:
+            yield sse({"type": "token", "value": greeting_reply()})
+            yield sse({"type": "done"})
+        return StreamingResponse(
+            quick_greet(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    # B) Accesos/Claves: instantáneo
+    if is_access_request(msg):
+        async def quick_access() -> AsyncGenerator[str, None]:
+            sysname = detect_system_hint(msg)
+            out = access_reply(sysname)
+            if user_insists(msg):
+                out += "\n\n" + escalation_hint()
+            yield sse({"type": "token", "value": out})
+            yield sse({"type": "done"})
+        return StreamingResponse(
+            quick_access(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    # C) Plantillas: instantáneo
+    tpl = find_template(msg)
+    if tpl:
+        async def quick_tpl() -> AsyncGenerator[str, None]:
+            out = tpl["reply"]
+            if user_insists(msg):
+                out = out.rstrip() + "\n\n" + escalation_hint()
+            yield sse({"type": "token", "value": out})
+            yield sse({"type": "done"})
+        return StreamingResponse(
+            quick_tpl(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    # D) IA streaming
+    async def event_generator() -> AsyncGenerator[str, None]:
+        yield sse({"type": "status", "value": "generando"})
+        prompt = build_prompt(msg)
+
+        try:
+            async for token in ollama_stream(prompt):
+                yield sse({"type": "token", "value": token})
+
+            if user_insists(msg):
+                yield sse({"type": "token", "value": "\n\n" + escalation_hint()})
+
+            yield sse({"type": "done"})
+        except httpx.HTTPError as e:
+            yield sse({"type": "error", "value": f"Error Ollama: {str(e)}"})
+            yield sse({"type": "done"})
+        except Exception as e:
+            yield sse({"type": "error", "value": f"Error interno: {str(e)}"})
+            yield sse({"type": "done"})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )

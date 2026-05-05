@@ -1,0 +1,248 @@
+# /opt/huap-chat/app/main.py
+# Soporte HUAP – Chat IA (FastAPI + Ollama + SSE)
+#
+# Endpoints:
+#   GET  /               -> entrega el frontend (static/index.html)
+#   GET  /api/health     -> healthcheck
+#   POST /api/chat       -> chat normal (JSON)
+#   GET  /api/chat/stream?message=...&sid=...  -> streaming SSE (EventSource)
+#
+# Requisitos:
+#   pip install fastapi uvicorn httpx
+#
+# Notas:
+# - Ollama corre en 127.0.0.1:11434
+# - Uvicorn corre en 127.0.0.1:8000 (detrás de Nginx)
+# - Streaming SSE: NO debe haber buffering en Nginx para /api/chat/stream
+
+# /opt/huap-chat/app/main_clarify_v1.py
+# Soporte HUAP – Chat IA (FastAPI + Ollama + SSE)
+# Versión: con bloqueo de mensajes cortos / ambiguos (PASO 2)
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import asyncio
+from dataclasses import dataclass, field
+from collections import deque
+from typing import AsyncGenerator, Dict, Any, Optional, Deque
+
+import httpx
+from fastapi import FastAPI, Query, Body, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+# =========================
+# Configuración
+# =========================
+PROJECT_ROOT = "/opt/huap-chat"
+
+STATIC_DIR = os.getenv("STATIC_DIR", f"{PROJECT_ROOT}/static")
+INDEX_HTML = os.getenv("INDEX_HTML", f"{STATIC_DIR}/index.html")
+
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
+MODEL = os.getenv("MODEL", "phi3:mini")
+
+SYSTEM_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    "Eres Soporte HUAP (TI).\n"
+    "Responde en español, claro y profesional.\n"
+    "Sé breve y directo.\n"
+    "Entrega solo información básica y accionable.\n"
+    "No inventes procedimientos.\n"
+    "No incluyas ejemplos salvo que se soliciten.\n"
+)
+
+DEFAULT_OPTIONS = {
+    "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "1024")),
+    "num_predict": int(os.getenv("OLLAMA_NUM_PREDICT", "140")),
+}
+KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+
+REQ_PORTAL_URL = os.getenv("REQ_PORTAL_URL", "http://solicitudes.hhuap.local/")
+ESCALATION_PHONE = os.getenv("ESCALATION_PHONE", "Anexo 281499")
+ESCALATION_EMAIL = os.getenv("ESCALATION_EMAIL", "operaciones@huap.online")
+
+# =========================
+# Memoria corta
+# =========================
+@dataclass
+class SessionState:
+    history: Deque[dict] = field(default_factory=lambda: deque(maxlen=12))
+    last_topic: str = ""
+    last_seen: float = field(default_factory=lambda: time.time())
+
+SESSIONS: dict[str, SessionState] = {}
+SESSIONS_LOCK = asyncio.Lock()
+SESSION_TTL_SECONDS = 7200
+
+# =========================
+# App
+# =========================
+app = FastAPI(title="Soporte HUAP - Chat IA", version="1.1.0")
+
+if os.path.isdir(STATIC_DIR):
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# =========================
+# Utilidades
+# =========================
+def sse(data: Dict[str, Any]) -> str:
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def is_greeting(text: str) -> bool:
+    t = (text or "").lower().strip()
+    return bool(re.match(r"^(hol\w*|buenas|hey|hello)\b", t))
+
+
+def greeting_reply() -> str:
+    return "Hola 👋 Soy Soporte HUAP – Chat IA. Indica el sistema y el problema."
+
+
+def user_insists(text: str) -> bool:
+    t = (text or "").lower()
+    return any(w in t for w in ["urgente", "escalar", "humano", "no funciona"])
+
+
+def escalation_hint() -> str:
+    return f"Escalamiento: {ESCALATION_PHONE} o {ESCALATION_EMAIL}"
+
+
+def detect_system_hint(text: str) -> str:
+    t = (text or "").lower()
+    if "sina" in t:
+        return "SINA"
+    if "erp" in t:
+        return "ERP"
+    if "lis" in t:
+        return "LIS"
+    if "ris" in t or "pacs" in t:
+        return "RIS/PACS"
+    if "correo" in t:
+        return "Correo"
+    if "red" in t or "wifi" in t:
+        return "Red"
+    return "el sistema"
+
+
+# =========================
+# PASO 2 – BLOQUEO MENSAJES CORTOS
+# =========================
+def is_too_short_or_ambiguous(text: str) -> bool:
+    t = (text or "").strip().lower()
+
+    if len(t) < 6:
+        return True
+
+    if re.fullmatch(r"\d+", t):
+        return True
+
+    if t in {"hola", "ok", "ya", "como", "1", "1como", "ayuda"}:
+        return True
+
+    return False
+
+
+CLARIFY_MESSAGE = (
+    "Para ayudarte bien, dime:\n"
+    "1) ¿Qué sistema? (SINA / ERP / LIS / RIS-PACS / Red / Correo)\n"
+    "2) ¿Qué error o síntoma ves?\n"
+    "3) ¿Desde cuándo ocurre?"
+)
+
+# =========================
+# Sesiones
+# =========================
+async def get_session(sid: str) -> SessionState:
+    async with SESSIONS_LOCK:
+        sess = SESSIONS.get(sid)
+        if not sess:
+            sess = SessionState()
+            SESSIONS[sid] = sess
+        sess.last_seen = time.time()
+        return sess
+
+
+async def add_history(sid: str, role: str, content: str) -> None:
+    async with SESSIONS_LOCK:
+        SESSIONS[sid].history.append({"role": role, "content": content})
+
+
+def build_prompt_with_memory(history: list[dict], user_msg: str) -> str:
+    convo = ""
+    for m in history:
+        convo += f"{m['role']}: {m['content']}\n"
+    convo += f"user: {user_msg}\nassistant:"
+    return SYSTEM_PROMPT + "\n" + convo
+
+
+# =========================
+# IA
+# =========================
+async def ollama_generate(prompt: str) -> str:
+    payload = {
+        "model": MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": DEFAULT_OPTIONS,
+    }
+    async with httpx.AsyncClient(timeout=120) as client:
+        r = await client.post(f"{OLLAMA_URL}/api/generate", json=payload)
+        r.raise_for_status()
+        return (r.json().get("response") or "").strip()
+
+
+# =========================
+# Rutas
+# =========================
+@app.get("/")
+async def root():
+    return FileResponse(INDEX_HTML)
+
+
+@app.post("/api/chat")
+async def chat(payload: Dict[str, Any] = Body(...)):
+    message = (payload.get("message") or "").strip()
+    sid = (payload.get("sid") or "anon").strip()
+
+    if is_too_short_or_ambiguous(message):
+        return {"reply": CLARIFY_MESSAGE}
+
+    sess = await get_session(sid)
+
+    if is_greeting(message):
+        return {"reply": greeting_reply()}
+
+    prompt = build_prompt_with_memory(list(sess.history), message)
+    reply = await ollama_generate(prompt)
+
+    await add_history(sid, "user", message)
+    await add_history(sid, "assistant", reply)
+
+    if user_insists(message):
+        reply += "\n\n" + escalation_hint()
+
+    return {"reply": reply}
+
+
+@app.get("/api/chat/stream")
+async def chat_stream(message: str, sid: str = "anon"):
+    if is_too_short_or_ambiguous(message):
+        async def quick():
+            yield sse({"type": "token", "value": CLARIFY_MESSAGE})
+            yield sse({"type": "done"})
+        return StreamingResponse(quick(), media_type="text/event-stream")
+
+    sess = await get_session(sid)
+
+    async def generator():
+        prompt = build_prompt_with_memory(list(sess.history), message)
+        async for token in ollama_stream(prompt):
+            yield sse({"type": "token", "value": token})
+        yield sse({"type": "done"})
+
+    return StreamingResponse(generator(), media_type="text/event-stream")
